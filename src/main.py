@@ -2,29 +2,41 @@
 Automação do Gerador de Relatórios (RH e Folha) para exportar a
 Ficha Financeira em PDF.
 
-Uso:
-    python main.py vinculos.xlsx          # colunas: matrícula | início | fim
-    python main.py --mat 22057 2017-2018  # matrícula + intervalo (ou um ano só)
-    python main.py --padrao               # matrícula 3198, ano 2026
-    python main.py --servidores "<dir>" --registros "<json>"   # chamado pelo painel
+Uso (ver `python main.py --help`):
+    python main.py vinculos.xlsx                  # colunas (pelo cabeçalho): matrícula | início | fim
+    python main.py 2017-2024 --mat 22057          # intervalo AAAA-AAAA (ou um ano AAAA) + matrícula
+    python main.py --registros "<json>"           # [{"matricula":"1234","inicio":2017,"fim":2019}]
+    python main.py --padrao                       # matrícula 3198, ano 2026 (outro plugin)
 
-Opções: --perf (relatório de tempos), --debug (diagnóstico detalhado)
+Opções: --pasta "<dir>"   pasta-base dos PDFs (<dir>/<servidor>/FICHA FINANCEIRA <ano>.pdf)
+        --perf (relatório de tempos), --debug (diagnóstico detalhado)
+        --retorno "<arquivo.json>"  grava status e as pastas que receberam fichas
+                                    (usado pelo AutoArquivo para o "Gerar Excel das Fichas")
+
+Toda a validação das entradas fica em entrada_fichas.py e roda ANTES de abrir
+o sistema.
 """
 
 import subprocess
-import argparse
 import ctypes
 import time
-import json
 import sys
+import re
 from contextlib import contextmanager
 from ctypes import wintypes
-from datetime import date, datetime
 from functools import wraps
 from pathlib import Path
 
-from openpyxl import load_workbook
 from pywinauto import Desktop, keyboard, mouse
+
+# Permite executar de qualquer diretório de trabalho (o painel usa cwd = pasta do script).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from retorno_fichas import (  # noqa: E402
+    RegistroFichas, confirmar_pdf_salvo, gravar_retorno, pdf_valido,
+)
+from entrada_fichas import (  # noqa: E402
+    ErroEntrada, criar_parser, preparar_pasta_base, validar_argumentos,
+)
 
 
 # ======================================================================
@@ -51,9 +63,12 @@ TITULO_PREPARANDO_IMPRESSAO = "Preparando - Ficha_Financeira_Resumo_Geral"
 TITULO_PREPARANDO_ERRO = "Preparando relatório - Ficha_Financeira_Resumo_Geral"
 TITULO_TESTE = "Teste"
 
-DIRETORIO_SERVIDORES = Path(
+# Diretório padrão (usado quando --pasta não é informado).
+DIRETORIO_PADRAO = Path(
     r"C:\Users\Joao Castro\Desktop\JOAO\Servidores"
 )
+# Pasta-base ATIVA nesta execução (--pasta ou o padrão); definida em main().
+DIRETORIO_SERVIDORES = DIRETORIO_PADRAO
 
 SCRIPT = Path(
     r"C:\Users\Joao Castro\Documents\FolhaInicio\src\main.py"
@@ -75,6 +90,9 @@ MAX_TENTATIVAS_FICHA = 3
 
 PERF_ATIVO = False
 DEBUG = False
+
+# Pastas que receberam ao menos um PDF (preenchido em salvar_pdf, lido em main).
+_REGISTRO = RegistroFichas()
 
 
 # ======================================================================
@@ -789,24 +807,33 @@ def processar_resultado(nome_funcionario, ano):
 @cronometrar()
 def executar_ficha(nome_funcionario, ano, controles):
     """
-    Clica em OK e trata o resultado. Se nenhuma janela aparecer, aperta
-    ENTER (provável aviso bloqueando a tela) e tenta de novo, no máximo
-    MAX_TENTATIVAS_FICHA vezes.
+    Clica em OK e trata o resultado. Se nenhuma janela aparecer, fecha o
+    aviso de preparação e tenta de novo, no máximo MAX_TENTATIVAS_FICHA
+    vezes (antes repetia sem limite). Devolve "ok" (PDF salvo) ou o
+    último resultado de falha.
     """
-    resultado = ""
-    while resultado != "ok":
+    resultado = "falhou"
+
+    for tentativa in range(1, MAX_TENTATIVAS_FICHA + 1):
         if not clicar_ok(controles):
             return "falhou"
-        
+
         resultado = processar_resultado(nome_funcionario, ano)
+
+        if resultado == "ok":
+            print("[OK] Processamento concluído.")
+            return resultado
 
         if resultado == "sem_janela":
             print(f"[ERRO] Nenhuma janela apareceu")
             janela = aguardar_janela(TITULO_PREPARANDO_IMPRESSAO)
-            janela.set_focus()
-            janela.close()
+            if janela is not None:
+                janela.set_focus()
+                janela.close()
 
-    print("[OK] Processamento concluído.")
+        print(f"[AVISO] Ano {ano}: tentativa {tentativa}/{MAX_TENTATIVAS_FICHA} "
+              f"sem PDF salvo ({resultado}).")
+
     return resultado
 
 
@@ -905,12 +932,17 @@ def imprimir_como_pdf(nome_funcionario, ano):
     return salvar_pdf(nome_funcionario, ano, janela_salvar)
 
 
+def caminho_pdf(pasta_servidor, ano):
+    """Caminho do PDF de um ano: <pasta do servidor>/FICHA FINANCEIRA <ano>.pdf."""
+    return Path(pasta_servidor) / f"FICHA FINANCEIRA {ano}.pdf"
+
+
 @cronometrar()
 def salvar_pdf(nome_funcionario, ano, janela):
     pasta_servidor = DIRETORIO_SERVIDORES / nome_funcionario
     pasta_servidor.mkdir(parents=True, exist_ok=True)
 
-    caminho_arquivo = pasta_servidor / f"FICHA FINANCEIRA {ano}.pdf"
+    caminho_arquivo = caminho_pdf(pasta_servidor, ano)
 
     print("Arquivo:", caminho_arquivo)
 
@@ -949,6 +981,9 @@ def salvar_pdf(nome_funcionario, ano, janela):
 
     hwnd_salvar = janela.handle
 
+    # Margem de 2 s para a granularidade do relógio do sistema de arquivos.
+    inicio_salvamento = time.time() - 2
+
     print("Clicando em Salvar...")
     botao_salvar.click()
 
@@ -957,6 +992,16 @@ def salvar_pdf(nome_funcionario, ano, janela):
     # Espera o diálogo de salvamento sumir antes de seguir.
     if not aguardar_fechamento(hwnd_salvar):
         print("ATENÇÃO: janela de salvamento continua aberta.")
+        return False
+
+    # O fechamento do diálogo não prova que o PDF existe: confirma em disco.
+    if not confirmar_pdf_salvo(caminho_arquivo, inicio_salvamento):
+        print(f"ATENÇÃO: o PDF não foi encontrado após salvar: {caminho_arquivo}")
+        return False
+
+    # Só entra no retorno se o arquivo existir e tiver tamanho > 0.
+    if not _REGISTRO.registrar_ficha(caminho_arquivo):
+        print(f"ATENÇÃO: PDF ausente ou vazio, não contabilizado: {caminho_arquivo}")
         return False
 
     print("PDF salvo.")
@@ -1100,6 +1145,37 @@ def _obter_campo_matricula(controles):
     return controles.em_cache("campo_matricula", buscar)
 
 
+def normalizar_matricula(valor):
+    """
+    Normaliza a matrícula para seis dígitos, completando com zeros à esquerda.
+
+    Exemplos:
+        2062    -> 002062
+        31205   -> 031205
+        002062  -> 002062
+        2062.0  -> 002062
+    """
+    if valor is None:
+        return None
+
+    texto = str(valor).strip()
+
+    if not texto:
+        return None
+
+    # Remove o .0 de valores numéricos lidos como float.
+    if texto.endswith(".0") and texto[:-2].isdigit():
+        texto = texto[:-2]
+
+    # Mantém somente os números.
+    numeros = re.sub(r"\D", "", texto)
+
+    if not numeros:
+        return None
+
+    return numeros.zfill(6)
+
+
 @cronometrar()
 def preencher_matricula(matricula, controles):
     janela = aguardar_janela(TITULO_GERADOR)
@@ -1116,172 +1192,13 @@ def preencher_matricula(matricula, controles):
 
     campo.set_focus()
     campo.type_keys("^a")
-    campo.type_keys(str(matricula))
+    campo.type_keys(normalizar_matricula(matricula))
+    time.sleep(.5)
     campo.type_keys("{ENTER}")
 
     print("Matrícula preenchida e confirmada:", matricula)
     return True
 
-
-# ======================================================================
-# EXCEL
-# ======================================================================
-
-def _converter_data(valor, numero_linha):
-    if isinstance(valor, datetime):
-        return valor.date()
-
-    if isinstance(valor, date):
-        return valor
-
-    if isinstance(valor, str):
-        return datetime.strptime(valor.strip(), "%d/%m/%Y").date()
-
-    raise ValueError(f"Data inválida na linha {numero_linha}: {valor!r}")
-
-
-@cronometrar()
-def ler_vinculos(caminho_excel):
-    caminho_excel = Path(caminho_excel)
-
-    if not caminho_excel.exists():
-        raise FileNotFoundError(
-            f"Arquivo de vínculos não encontrado: {caminho_excel}"
-        )
-
-    wb = load_workbook(caminho_excel, read_only=True, data_only=True)
-
-    try:
-        ws = wb.active
-        vinculos = []
-
-        for numero_linha, linha in enumerate(
-            ws.iter_rows(min_col=1, max_col=3, values_only=True), start=1
-        ):
-            # Em modo read_only a linha pode vir mais curta que 3 colunas.
-            matricula, inicio, fim = (tuple(linha) + (None,) * 3)[:3]
-
-            if matricula is None and inicio is None and fim is None:
-                continue
-
-            try:
-                matricula_num = int(matricula)
-            except (TypeError, ValueError, OverflowError):
-                continue  # cabeçalho ou linha inválida
-
-            data_inicio = _converter_data(inicio, numero_linha)
-            data_fim = _converter_data(fim, numero_linha)
-
-            if data_inicio > data_fim:
-                raise ValueError(
-                    f"Data inicial posterior à final na linha {numero_linha}."
-                )
-
-            vinculos.append({
-                "matricula": matricula_num,
-                "inicio": data_inicio,
-                "fim": data_fim,
-            })
-
-        if not vinculos:
-            raise ValueError(
-                "Nenhum vínculo válido encontrado nas colunas A, B e C."
-            )
-
-        return vinculos
-
-    finally:
-        wb.close()
-
-
-# ======================================================================
-# PLANO DE EXECUÇÃO
-# ======================================================================
-
-def _parse_intervalo(texto, parser):
-    """'2017-2024' ou '2017' -> lista de anos."""
-    try:
-        partes = [int(p) for p in texto.split("-")]
-    except ValueError:
-        parser.error("Intervalo inválido. Use ANO_INICIAL-ANO_FINAL.")
-
-    if len(partes) == 1:
-        partes = partes * 2
-
-    if len(partes) != 2:
-        parser.error("Intervalo inválido. Use ANO_INICIAL-ANO_FINAL.")
-
-    ano_inicial, ano_final = partes
-
-    if ano_inicial > ano_final:
-        parser.error("O ano inicial não pode ser maior que o ano final.")
-
-    return list(range(ano_inicial, ano_final + 1))
-
-
-def vinculos_de_registros(texto, parser):
-    """JSON do painel (anos) -> mesmo formato devolvido por ler_vinculos()."""
-    try:
-        dados = json.loads(texto)
-        if not isinstance(dados, list) or not dados:
-            raise ValueError("esperada uma lista não vazia")
-
-        vinculos = []
-        for i, d in enumerate(dados, start=1):
-            inicio, fim = int(d["inicio"]), int(d["fim"])
-            if inicio > fim:
-                raise ValueError(f"registro {i}: ano inicial maior que o final")
-            vinculos.append({
-                "matricula": int(d["matricula"]),
-                "inicio": date(inicio, 1, 1),
-                "fim": date(fim, 12, 31),
-            })
-    except (ValueError, TypeError, KeyError) as exc:
-        parser.error(f"--registros inválido: {exc}")
-
-    return vinculos
-
-
-def _plano_de_vinculos(vinculos):
-    # Sem duplicatas, mantendo a ordem de entrada.
-    matriculas = list(dict.fromkeys(v["matricula"] for v in vinculos))
-
-    # Todas as matrículas ficam na seleção ao mesmo tempo, então a
-    # ficha de cada ano é gerada UMA vez, cobrindo a união dos anos
-    # de todos os vínculos.
-    anos = sorted({
-        ano
-        for v in vinculos
-        for ano in range(v["inicio"].year, v["fim"].year + 1)
-    })
-    return matriculas, anos
-
-
-def montar_plano(args, parser):
-    """
-    Valida a entrada ANTES de mexer na interface.
-    Retorna (matriculas, anos).
-    """
-    if args.padrao:
-        print("MODO PADRÃO")
-        return [3198], [2026]
-
-    if args.registros:
-        return _plano_de_vinculos(vinculos_de_registros(args.registros, parser))
-
-    if args.entrada and args.entrada.lower().endswith(".xlsx"):
-        return _plano_de_vinculos(ler_vinculos(args.entrada))
-
-    if args.mat is None:
-        parser.error(
-            "Informe o caminho de um vinculos.xlsx, "
-            "--mat com o intervalo, ou --padrao."
-        )
-
-    if not args.entrada:
-        parser.error("Informe o intervalo de anos. Exemplo: 2017-2024")
-
-    return [args.mat], _parse_intervalo(args.entrada, parser)
 
 # =========================================================================
 # SISTEMA DE ABERTURA DA JANELA DE FICHA FINANCEIRA - GERADOR DE RELATORIOS
@@ -1375,8 +1292,9 @@ def ligar_janela_ficha():
 # ======================================================================
 
 @cronometrar("main")
-def executar(args, parser):
-    matriculas, anos = montar_plano(args, parser)
+def executar(plano):
+    """Processa o plano (já validado). Devolve True só se não houve nenhuma falha."""
+    matriculas, anos = plano.matriculas, plano.anos
 
     print(f"Matrículas: {matriculas}")
     print(f"Anos: {anos}\n")
@@ -1392,26 +1310,39 @@ def executar(args, parser):
     print("ETAPA 1: PREENCHER AS MATRÍCULAS")
     print("=" * 70)
 
+    preenchidas = []
+
     for indice, matricula in enumerate(matriculas, start=1):
         print(f"[{indice}/{len(matriculas)}] Matrícula: {matricula}")
 
-        if not preencher_matricula(matricula, controles):
-            print(
-                f"ERRO ao preencher a matrícula {matricula}. "
-                "Processamento interrompido."
-            )
-            return
+        try:
+            preenchida = preencher_matricula(matricula, controles)
+        except Exception as exc:
+            print(f"ERRO ao preencher a matrícula {matricula}: {type(exc).__name__}: {exc}")
+            preenchida = False
+
+        # Uma matrícula com problema não impede as demais.
+        if not preenchida:
+            print(f"ERRO ao preencher a matrícula {matricula}. Seguindo com as demais.")
+            _REGISTRO.registrar_falha(f"matrícula {matricula} não preenchida")
+            continue
+
+        preenchidas.append(matricula)
+
+    if not preenchidas:
+        print("Nenhuma matrícula foi preenchida. Processamento interrompido.")
+        return False
 
     # O nome não muda entre os anos: lido uma vez.
     nome_funcionario = obter_nome_funcionario(janela)
     print("Funcionário:", nome_funcionario)
+    pasta_servidor = DIRETORIO_SERVIDORES / nome_funcionario
 
     print()
     print("=" * 70)
     print("ETAPA 2: PROCESSAR OS ANOS")
     print("=" * 70)
 
-    falhas = []
     tempos_ano = {}
 
     for indice, ano in enumerate(anos, start=1):
@@ -1422,18 +1353,24 @@ def executar(args, parser):
 
         inicio_ano = time.perf_counter()
 
-        if not alterar_ano(ano, controles):
-            falhas.append((ano, "ano não alterado"))
-            tempos_ano[ano] = time.perf_counter() - inicio_ano
-            continue
+        # Falha em um ano é registrada e o próximo ano segue.
+        try:
+            if not alterar_ano(ano, controles):
+                resultado = "ano não alterado"
+            else:
+                resultado = executar_ficha(nome_funcionario, ano, controles)
+        except Exception as exc:
+            resultado = f"erro: {type(exc).__name__}: {exc}"
 
-        resultado = executar_ficha(nome_funcionario, ano, controles)
+        # "ok" só vale com o PDF do ano realmente em disco (existe e tamanho > 0).
+        if resultado == "ok" and not pdf_valido(caminho_pdf(pasta_servidor, ano)):
+            resultado = "PDF ausente ou vazio após salvar"
+
         tempos_ano[ano] = time.perf_counter() - inicio_ano
-
         print(f"Tempo do ano {ano}: {tempos_ano[ano]:.2f} s")
 
-        if resultado != "preview":
-            falhas.append((ano, resultado))
+        if resultado != "ok":
+            _REGISTRO.registrar_falha(str(resultado), ano, pasta_servidor)
 
     print()
     print("=" * 70)
@@ -1443,10 +1380,16 @@ def executar(args, parser):
         media = sum(tempos_ano.values()) / len(tempos_ano)
         print(f"Tempo médio por ano: {media:.2f} s")
 
+    print(f"Fichas salvas: {_REGISTRO.total_fichas} "
+          f"em {len(_REGISTRO.pastas)} pasta(s)")
+
+    falhas = _REGISTRO.falhas
+
     if falhas:
-        print("Anos com problema:")
-        for ano, motivo in falhas:
-            print(f"  - {ano}: {motivo}")
+        print("Falhas registradas:")
+        for falha in falhas:
+            alvo = f"ano {falha['ano']}" if falha["ano"] is not None else "geral"
+            print(f"  - {alvo}: {falha['motivo']}")
     else:
         print("Todos os anos foram processados com sucesso.")
 
@@ -1455,68 +1398,43 @@ def executar(args, parser):
     return not falhas
 
 
-def main():
-    global PERF_ATIVO, DEBUG, DIRETORIO_SERVIDORES
+def main(argv=None):
+    global PERF_ATIVO, DEBUG, DIRETORIO_SERVIDORES, _REGISTRO
 
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "entrada",
-        nargs="?",
-        help="Caminho do vinculos.xlsx ou intervalo de anos",
-    )
-    parser.add_argument(
-        "--mat", type=int, help="Matrícula para processamento manual"
-    )
-    parser.add_argument(
-        "--padrao",
-        action="store_true",
-        help="Executa matrícula 3198 no ano 2026",
-    )
-    parser.add_argument(
-        "--perf",
-        action="store_true",
-        help="Exibe relatório de desempenho da execução",
-    )
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        help="Exibe mensagens detalhadas de diagnóstico",
-    )
-    parser.add_argument(
-        "--servidores",
-        help="Pasta onde ficam as pastas dos servidores (sobrescreve o padrão)",
-    )
-    parser.add_argument(
-        "--registros",
-        help='JSON de vínculos do painel: [{"matricula":"1234","inicio":2017,"fim":2019}]',
-    )
-    parser.add_argument(
-        "--pasta",
-        help="Enviado pelo painel; ainda não utilizado pelo AutoFicha",
-    )
-    
-    args = parser.parse_args()
+    parser = criar_parser()
+    args = parser.parse_args(argv)
 
     PERF_ATIVO = args.perf
     DEBUG = args.debug
+    _REGISTRO = RegistroFichas()
 
-    if args.servidores:
-        pasta = Path(args.servidores)
-        if not pasta.is_dir():
-            parser.error(f"Pasta de servidores não encontrada: {pasta}")
-        DIRETORIO_SERVIDORES = pasta
+    # Toda a validação acontece ANTES de abrir ou controlar o sistema.
+    try:
+        plano = validar_argumentos(args)
+        preparar_pasta_base(plano)
+    except ErroEntrada as exc:
+        # O painel recebe o motivo no JSON (status "falha"), além do código 2.
+        gravar_retorno(args.retorno, _REGISTRO, False, f"Entrada inválida: {exc}")
+        parser.error(str(exc))
 
-    if args.pasta:
-        print(f"[AVISO] --pasta ({args.pasta}) não é usado pelo AutoFicha; ignorado.")
+    DIRETORIO_SERVIDORES = plano.pasta_base or DIRETORIO_PADRAO
+
+    if plano.modo == "padrao":
+        print("MODO PADRÃO")
+
+    print(f"Pasta-base dos PDFs: {DIRETORIO_SERVIDORES}")
 
     inicio_execucao = time.perf_counter()
 
-    ligar_janela_ficha()
-
     ok = False
+    erro_geral = ""
+    retorno_gravado = True
     try:
-        ok = executar(args, parser)
+        ligar_janela_ficha()
+        ok = executar(plano)
+    except BaseException as exc:  # inclui Ctrl+C
+        erro_geral = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        raise
     finally:
         tempo_total = time.perf_counter() - inicio_execucao
 
@@ -1526,7 +1444,14 @@ def main():
 
         # Detalhamento por etapa (só com --perf)
         imprimir_relatorio_tempos()
-    if not ok:
+
+        # Sempre grava (mesmo sem fichas ou com erro), para o painel distinguir
+        # "terminou sem resultados" de "não retornou nada".
+        if not ok and not erro_geral and not _REGISTRO.falhas:
+            erro_geral = "Processamento interrompido antes de concluir."
+        retorno_gravado = gravar_retorno(args.retorno, _REGISTRO, bool(ok), erro_geral)
+
+    if not ok or not retorno_gravado:
         sys.exit(1)
 
 if __name__ == "__main__":
