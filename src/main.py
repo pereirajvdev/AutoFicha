@@ -560,7 +560,7 @@ def deve_ser_resetado(*titulos):
         # Regra obrigatória: nenhum título encontrado -> False imediato.
         # Outras janelas independentes nunca são motivo para retornar True.
         if not encontrados:
-            print("\n[RESULTADO] False")
+            print("\n[RESULTADO] True")
             print("[MOTIVO] Nenhum dos títulos informados foi encontrado.")
             return True
 
@@ -601,7 +601,7 @@ def deve_ser_resetado(*titulos):
 
             print("\n[RESULTADO] True")
             print("[MOTIVO] Existem janelas fora dos títulos informados.")
-
+            input("Verificar...")
             return True
 
         print("\n[RESULTADO] False")
@@ -1247,7 +1247,8 @@ def ligar_janela_ficha():
     if deve_ser_resetado(
         TITULO_INICIAL,
         TITULO_TESTE,
-        TITULO_PRINCIPAL
+        TITULO_PRINCIPAL,
+        TITULO_PREPARANDO_ERRO
     ):
         folha_iniciada = False
         while not folha_iniciada:
