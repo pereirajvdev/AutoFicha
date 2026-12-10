@@ -60,7 +60,9 @@ TITULO_CONFIRMAR_SOBRESCRITA = "Confirmar Salvar como"
 TITULO_FICHA = "Ficha_Financeira_Resumo_Geral"
 TITULO_IMPRIMIR = "Imprimir"
 TITULO_PREPARANDO_IMPRESSAO = "Preparando - Ficha_Financeira_Resumo_Geral"
-TITULO_PREPARANDO_ERRO = "Preparando relatório - Ficha_Financeira_Resumo_Geral"
+TITULO_PREPARANDO_FICHA = "Preparando relatório - Ficha_Financeira_Resumo_Geral"
+TITULO_PREPARANDO_LANCAMENTOS = "Preparando relatório - Lancamentos_Especificos__por_Ano"
+TITULO_PREVIEW = "Print preview"
 TITULO_TESTE = "Teste"
 
 # Diretório padrão (usado quando --pasta não é informado).
@@ -646,7 +648,7 @@ def tratar_erro(janela_erro):
     print("Fechada a janela de erro")
 
     # identifica a Preparando relatório - Ficha_Financeira_Resumo_Geral e fecha
-    janela = aguardar_janela(TITULO_PREPARANDO_ERRO)
+    janela = aguardar_janela(TITULO_PREPARANDO_FICHA)
     janela.close()
 
     janela = exigir_janela(TITULO_GERADOR)
@@ -1248,7 +1250,9 @@ def ligar_janela_ficha():
         TITULO_INICIAL,
         TITULO_TESTE,
         TITULO_PRINCIPAL,
-        TITULO_PREPARANDO_ERRO
+        TITULO_PREPARANDO_FICHA,
+        TITULO_PREPARANDO_LANCAMENTOS,
+        TITULO_PREVIEW
     ):
         folha_iniciada = False
         while not folha_iniciada:
